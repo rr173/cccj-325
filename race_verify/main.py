@@ -13,7 +13,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
-from . import services, shuttle
+from . import services, shuttle, supply
 from .database import DEFAULT_DB_PATH, connect, init_db
 from .models import (
     CourseCreate,
@@ -26,6 +26,14 @@ from .models import (
     ScanAck,
     ScanBatchIn,
     ScanIn,
+    SupplyInboundIn,
+    SupplyIssueIn,
+    SupplyReceiveIn,
+    SupplyRecallIn,
+    SupplySettleIn,
+    SupplyShipIn,
+    SupplyStationIn,
+    SupplyTransferIn,
     ShuttleRearrangeIn,
     ShuttleRequestCreate,
     ShuttleStopCompleteIn,
@@ -248,6 +256,117 @@ def rearrange_shuttle_request(
 ):
     """调度员为待安排的单重新安排。"""
     status, body = shuttle.rearrange_request(db, request_id, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+# ---------- 补给调拨 ----------
+
+@router.post("/supply/stations")
+def register_supply_station(
+    payload: SupplyStationIn, db: sqlite3.Connection = Depends(get_db)
+):
+    """登记补给站；入库、发放与调拨均要求站点已登记。"""
+    status, body = supply.register_station(db, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.get("/supply/stations")
+def list_supply_stations(db: sqlite3.Connection = Depends(get_db)):
+    return supply.list_stations(db)
+
+
+@router.post("/supply/inbound")
+def supply_inbound(payload: SupplyInboundIn, db: sqlite3.Connection = Depends(get_db)):
+    """按站、品种、批号、到期时刻与数量登记入库（召回/到期货入隔离库存）。"""
+    status, body = supply.inbound(db, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.get("/supply/lots")
+def list_supply_lots(
+    variety: Optional[str] = None, db: sqlite3.Connection = Depends(get_db)
+):
+    """批号台账：到期时刻、召回状态与当前是否合格（同品种同批号跨站共用）。"""
+    return supply.list_lots(db, variety)
+
+
+@router.get("/supply/stations/{station}")
+def get_supply_station(station: str, db: sqlite3.Connection = Depends(get_db)):
+    """按站查看各批可用与隔离库存（查询时间取最近一次成功操作时间）。"""
+    return supply.station_view(db, station)
+
+
+@router.post("/supply/transfers")
+def create_supply_transfer(
+    payload: SupplyTransferIn, db: sqlite3.Connection = Depends(get_db)
+):
+    """受理调拨单：可分批发运，库存不够也受理，受理即给出预留与缺口。"""
+    status, body = supply.create_transfer(db, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.get("/supply/transfers")
+def list_supply_transfers(
+    status: Optional[str] = None, db: sqlite3.Connection = Depends(get_db)
+):
+    return supply.list_transfers(db, status)
+
+
+@router.get("/supply/transfers/{transfer_id}")
+def get_supply_transfer(transfer_id: int, db: sqlite3.Connection = Depends(get_db)):
+    """合格实收、预计可用在途、预留、扣除预留后的缺口、各批实收与短缺。"""
+    return supply.transfer_view(db, transfer_id)
+
+
+@router.post("/supply/transfers/{transfer_id}/ship")
+def ship_supply_transfer(
+    transfer_id: int,
+    payload: SupplyShipIn,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """按不超过预留的数量发运，服务 FEFO 选批，发运后立即形成在途批。"""
+    status, body = supply.ship_transfer(db, transfer_id, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.post("/supply/shipments/{shipment_id}/receive")
+def receive_supply_shipment(
+    shipment_id: int,
+    payload: SupplyReceiveIn,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """目的站按发运批次分次点收；召回/到期货照实入隔离库存。"""
+    body = {**payload.model_dump(), "shipment_id": shipment_id}
+    status, result = supply.receive_shipment(db, body)
+    return JSONResponse(status_code=status, content=result)
+
+
+@router.post("/supply/transfers/{transfer_id}/settle")
+def settle_supply_transfer(
+    transfer_id: int,
+    payload: SupplySettleIn,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """结清调拨单：未收到的余量记短缺，不退回来源站。"""
+    status, body = supply.settle_transfer(db, transfer_id, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.post("/supply/issues")
+def issue_supply_stock(
+    payload: SupplyIssueIn, db: sqlite3.Connection = Depends(get_db)
+):
+    """站内按品种、数量直接发放给选手；不能占用任何调拨单的预留。"""
+    status, body = supply.issue_stock(db, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.post("/supply/recalls")
+def recall_supply_lot(
+    payload: SupplyRecallIn, db: sqlite3.Connection = Depends(get_db)
+):
+    """全局召回某品种某批号（不可撤销）；各站尚存货与在途量即刻转隔离。"""
+    status, body = supply.recall_lot(db, payload.model_dump())
     return JSONResponse(status_code=status, content=body)
 
 

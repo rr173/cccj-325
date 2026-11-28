@@ -5,6 +5,8 @@
 - database:     SQLite 连接与建表
 - models:       Pydantic 请求/响应模型
 - services:     数据库事务编排（扫描、切换、离场、复核）
+- shuttle:      接驳调度（班次、订座、办结、折返、重排）
+- supply:       补给调拨（入库、预留、发运、点收、发放、召回）
 - main:         FastAPI 应用与路由
 """
 

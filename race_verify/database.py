@@ -148,6 +148,101 @@ CREATE TABLE IF NOT EXISTS shuttle_meta (
     key     TEXT PRIMARY KEY,
     value   INTEGER NOT NULL
 );
+
+-- ========== 补给调拨 ==========
+
+-- 补给站（调拨单与入库均引用已登记站）
+CREATE TABLE IF NOT EXISTS supply_stations (
+    station     TEXT PRIMARY KEY,
+    created_at  INTEGER NOT NULL
+);
+
+-- 批号台账：同一品种的同一批号跨站共用到期时刻与召回状态；召回不可撤销
+CREATE TABLE IF NOT EXISTS supply_lots (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    variety     TEXT NOT NULL,
+    lot_no      TEXT NOT NULL,
+    expiry_at   INTEGER NOT NULL,
+    recalled    INTEGER NOT NULL DEFAULT 0,
+    recalled_at INTEGER,
+    created_at  INTEGER NOT NULL,
+    UNIQUE(variety, lot_no)
+);
+
+-- 各站各批库存单量账目；合格/隔离状态由批号召回状态与当前赛事时间派生
+-- （批号全局召回或到期后，各站尚存货物统一视为隔离，不再搬移账目）
+CREATE TABLE IF NOT EXISTS supply_stock (
+    station     TEXT NOT NULL REFERENCES supply_stations(station),
+    lot_id      INTEGER NOT NULL REFERENCES supply_lots(id),
+    quantity    INTEGER NOT NULL CHECK (quantity >= 0),
+    PRIMARY KEY (station, lot_id)
+);
+
+-- 调拨单：open 办理中 / settled 已结清（shortage 记短缺，不退回来源站）
+CREATE TABLE IF NOT EXISTS supply_transfers (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    source        TEXT NOT NULL REFERENCES supply_stations(station),
+    destination   TEXT NOT NULL REFERENCES supply_stations(station),
+    variety       TEXT NOT NULL,
+    quantity      INTEGER NOT NULL CHECK (quantity > 0),
+    min_expiry    INTEGER NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'open',
+    shortage      INTEGER,
+    settled_at    INTEGER,
+    created_at    INTEGER NOT NULL,
+    CHECK (source <> destination)
+);
+CREATE INDEX IF NOT EXISTS idx_supply_transfers_open
+    ON supply_transfers(source, variety, status);
+
+-- 在途批次：一次发运由服务选批，按实际批号拆成若干批，立即离开来源站
+CREATE TABLE IF NOT EXISTS supply_shipments (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    transfer_id   INTEGER NOT NULL REFERENCES supply_transfers(id),
+    lot_id        INTEGER NOT NULL REFERENCES supply_lots(id),
+    quantity      INTEGER NOT NULL CHECK (quantity > 0),
+    received      INTEGER NOT NULL DEFAULT 0 CHECK (received <= quantity),
+    shipped_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_supply_shipments_transfer ON supply_shipments(transfer_id);
+
+-- 点收流水：可分次点收；qualified 为点收时刻判定，事后召回/到期不倒扣
+CREATE TABLE IF NOT EXISTS supply_receipts (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    shipment_id   INTEGER NOT NULL REFERENCES supply_shipments(id),
+    transfer_id   INTEGER NOT NULL REFERENCES supply_transfers(id),
+    lot_id        INTEGER NOT NULL REFERENCES supply_lots(id),
+    station       TEXT NOT NULL,
+    quantity      INTEGER NOT NULL CHECK (quantity > 0),
+    qualified     INTEGER NOT NULL,
+    received_at   INTEGER NOT NULL
+);
+
+-- 站内直接发放流水（发给选手，不占用任何调拨单预留）
+CREATE TABLE IF NOT EXISTS supply_issues (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    station     TEXT NOT NULL,
+    variety     TEXT NOT NULL,
+    lot_id      INTEGER NOT NULL REFERENCES supply_lots(id),
+    quantity    INTEGER NOT NULL CHECK (quantity > 0),
+    issued_at   INTEGER NOT NULL
+);
+
+-- 补给写操作幂等：操作编号 → 原处理结果（仅记录处理成功的命令）
+CREATE TABLE IF NOT EXISTS supply_operations (
+    op_id       TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    response    TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+
+-- 补给命令流元数据（last_now = 上一成功操作的赛事时间；查询以此为准）
+CREATE TABLE IF NOT EXISTS supply_meta (
+    key     TEXT PRIMARY KEY,
+    value   INTEGER NOT NULL
+);
 """
 
 

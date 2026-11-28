@@ -11,7 +11,7 @@ pip install -r requirements.txt
 uvicorn race_verify.main:app            # 默认数据库 /workspace/race_verify.db
 RACE_VERIFY_DB=/path/to/race.db uvicorn race_verify.main:app
 # 交互式文档：http://127.0.0.1:8000/docs
-pytest -q                               # 60 个测试（纯逻辑 + API 集成）
+pytest -q                               # 93 个测试（纯逻辑 + API 集成）
 ```
 
 ## 领域模型与规则实现
@@ -132,6 +132,60 @@ pytest -q                               # 60 个测试（纯逻辑 + API 集成�
 - `GET /shuttles/trips/{id}`：各停靠点状态与实际办结情况（办结时间、
   实际上下车名单）、尚未走过的各段占座。
 
+### 6. 补给调拨（入库、预留、发运、点收、召回）
+
+比赛当天补给站之间调拨饮水与食品，同一站也在向选手发放。补给写操作与
+接驳命令各自维护独立的命令流（互不推进对方的时间游标），但语义一致：
+都携带 `op_id` 与 `now`，同号同参重送取回原结果、同号异参 `409`，
+`now` 按非递减顺序办理，失败整体回滚、不占用操作编号；查询以最近一次
+**成功**补给操作的时间（`as_of`）为准。
+
+**批号台账**：站务按补给站、品种、批号、到期时刻与正整数数量登记入库，
+时间一律是赛事本地整数秒。同一品种的同一批号跨站共用到期时刻与召回
+状态（重复登记须给出相同到期时刻，否则 `409`）。召回是全局且不可撤销
+的。批号在任一时刻只有两种状态：合格（未召回且到期时刻**严格晚于**
+当前时间）或隔离。召回或到期的货仍须记账（入隔离库存），但不得发放或
+发运；到期不需要命令，查询时间越过到期时刻后自动归入隔离，账目不搬移。
+
+**调拨受理与预留**：一张调拨单给出来源站、目的站、品种、所需数量与
+目的站要求的保质下限 `min_expiry`；合格批次的到期时刻必须同时严格晚于
+当前时间与该下限。库存不够也受理（单据先建起来，缺口可后续补足）。
+
+- 每单**尚需落实量** `outstanding` = 所需数量 − 已按合格货确认的实收量
+  − 当前仍合格的在途量（不为负）；
+- 来源站的合格库存按调拨单**受理顺序**（单号升序）尽量预留，可只预留
+  一部分；后单只能用前单落实后剩下的库存，因此不可能挤掉前单可得到的
+  数量。预留只是数量口径，**不指定批号**；
+- 预留不持久化为批号绑定：每次查询与每次写操作都按最新库存/有效性
+  **整体重算**（`_allocation_plan`）。重算时每单在满足下限的批次里按
+  FEFO 取用——先到期先出、同到期按批号字典序。早单先吃最短保质期的
+  批次，因此两张单都能保住的量不会只因早单曾「占过」某批次而少算；
+- 召回/到期使在途量不再算作可用到货后，`outstanding` 自动回升，新预留
+  与后续操作立即使用新分配；此前已按合格货确认的履约量不倒扣。
+
+**发运与站内发放**：
+
+- 发运指定调拨单与不超过其当前预留的数量，由服务按该单的 FEFO 分配
+  选批（一次可拆成多个实际批号的在途批）。发运后货物立即离开来源站、
+  减扣来源站账目，形成带实际批号与数量的在途批；
+- 站内直接发放按品种与数量办理，同样 FEFO 选批，但只能动用**扣除全部
+  调拨预留后的自由合格库存**，不能占用任何调拨单的预留；合格库存不足
+  （含只剩隔离货）时整单拒绝。
+
+**点收与结清**：目的站按发运批次与实际批号分次点收，实收不得超过该
+在途批余量（可携带 `lot_no` 核对）。点收时刻合格则计为合格履约，召回
+或到期的货照实入目的站**隔离库存**，不计合格履约；点收后再召回/到期
+不改变已确认的合格履约量，但该批在各站尚存的货仍统一隔离。在途货召回
+或到期后不再算可用到货，但不抹掉仍须点收的货。结清（`settle`）要求
+全部在途批点收完毕，未收到的余量记为 `shortage`（短缺，不退回来源
+站），结清后不能再发运或点收。
+
+**并发与持久化**：所有补给写操作在单个 `BEGIN IMMEDIATE` 事务内完成
+「幂等检查 → 时间检查 → 业务处理 → 记录结果」，并持有进程级锁；
+发放、发运、点收与召回并发时，库存与履约结果总能由某一个合法办理顺序
+解释，失败不留部分变化；记录全部落 SQLite，重启不丢，重启后重送同一
+操作编号仍取回原结果。
+
 ## 数据模型（SQLite）
 
 | 表 | 说明 |
@@ -149,6 +203,15 @@ pytest -q                               # 60 个测试（纯逻辑 + API 集成�
 | `shuttle_legs` | 行程车段：预约 → 上车 → 下车，或失效释放 |
 | `shuttle_operations` | 调度命令幂等：操作编号 → 原处理结果 |
 | `shuttle_meta` | 命令流元数据（上一命令的赛事时间） |
+| `supply_stations` | 补给站登记 |
+| `supply_lots` | 批号台账：品种+批号唯一，跨站共用到期时刻与召回状态 |
+| `supply_stock` | 各站各批账目单量；合格/隔离由批号状态与查询时间派生 |
+| `supply_transfers` | 调拨单（来源/目的站、品种、数量、保质下限、短缺与结清状态） |
+| `supply_shipments` | 发运形成的在途批（实际批号、数量、已点收量） |
+| `supply_receipts` | 点收流水（分次点收，记录点收时刻合格判定） |
+| `supply_issues` | 站内直接发放流水 |
+| `supply_operations` | 补给写操作幂等：操作编号 → 原处理结果 |
+| `supply_meta` | 补给命令流元数据（上一成功操作的赛事时间） |
 
 ## API 一览
 
@@ -173,9 +236,59 @@ pytest -q                               # 60 个测试（纯逻辑 + API 集成�
 | `POST /shuttles/requests` | 受理接驳请求并尝试订妥整段行程 |
 | `GET /shuttles/requests` / `GET /shuttles/requests/{id}` | 请求列表（可按号码牌过滤）/ 单查询 |
 | `POST /shuttles/requests/{id}/rearrange` | 调度员为待安排的单重新安排 |
+| `POST /supply/stations` / `GET /supply/stations` | 登记补给站 / 列表 |
+| `POST /supply/inbound` | 入库（站、品种、批号、到期时刻、数量；到期货入隔离） |
+| `GET /supply/lots?variety=` | 批号台账：到期时刻、召回状态、当前是否合格 |
+| `GET /supply/stations/{station}` | 按站查看各批可用与隔离库存、品种合计 |
+| `POST /supply/transfers` | 受理调拨单（不够也受理，返回预留与缺口） |
+| `GET /supply/transfers?status=` / `GET /supply/transfers/{id}` | 调拨单列表 / 单详情 |
+| `POST /supply/transfers/{id}/ship` | 按不超过预留的数量发运，服务 FEFO 选批 |
+| `POST /supply/shipments/{id}/receive` | 目的站分次点收（可核对批号） |
+| `POST /supply/transfers/{id}/settle` | 结清，未收到余量记短缺 |
+| `POST /supply/issues` | 站内直接发放（不占用调拨预留） |
+| `POST /supply/recalls` | 全局召回批号（不可撤销） |
 
 所有 `POST /shuttles/**` 命令都携带 `op_id`（操作编号，幂等）与 `now`
-（当前赛事时间，非递减）。
+（当前赛事时间，非递减）。所有 `POST /supply/**` 写操作同样携带
+`op_id` 与 `now`，两套命令流的时间游标与幂等表相互独立。
+
+### 补给接口使用示例
+
+```bash
+# 1. 登记两个补给站
+curl -X POST localhost:8000/supply/stations -H 'content-type: application/json' \
+  -d '{"op_id":"s1","now":1000,"station":"A"}'
+curl -X POST localhost:8000/supply/stations -H 'content-type: application/json' \
+  -d '{"op_id":"s2","now":1000,"station":"B"}'
+
+# 2. A 站入库 10 件水（批号 W1，到期时刻 5000）
+curl -X POST localhost:8000/supply/inbound -H 'content-type: application/json' \
+  -d '{"op_id":"i1","now":1000,"station":"A","variety":"water",
+       "lot_no":"W1","expiry_at":5000,"quantity":10}'
+
+# 3. 开调拨单：A → B，6 件水，目的站要求到期时刻晚于 3000
+curl -X POST localhost:8000/supply/transfers -H 'content-type: application/json' \
+  -d '{"op_id":"t1","now":1000,"source":"A","destination":"B",
+       "variety":"water","quantity":6,"min_expiry":3000}'
+# 响应含 reserved（预留）、outstanding（尚需落实）、gap_after_reservation
+
+# 4. 分批发运（数量不得超过预留；批号由服务 FEFO 选定）
+curl -X POST localhost:8000/supply/transfers/1/ship \
+  -H 'content-type: application/json' -d '{"op_id":"sh1","now":1100,"quantity":4}'
+
+# 5. B 站按在途批分次点收
+curl -X POST localhost:8000/supply/shipments/1/receive \
+  -H 'content-type: application/json' \
+  -d '{"op_id":"r1","now":1200,"shipment_id":1,"quantity":4}'
+
+# 6. 全部点收后结清，未收到余量记 shortage
+curl -X POST localhost:8000/supply/transfers/1/settle \
+  -H 'content-type: application/json' -d '{"op_id":"se1","now":1300}'
+
+# 查询：站内各批可用/隔离库存；调拨单履约口径与各批实收、短缺
+curl localhost:8000/supply/stations/A
+curl localhost:8000/supply/transfers/1
+```
 
 ## 代码结构
 
@@ -186,9 +299,11 @@ race_verify/
   models.py         # Pydantic 模型
   services.py       # 核验事务编排、幂等、复核标记
   shuttle.py        # 接驳调度：班次/订座/办结/折返/重排、命令幂等与串行化
+  supply.py         # 补给调拨：入库/预留重算/FEFO 发运/点收/召回、命令幂等与串行化
   main.py           # FastAPI 路由与应用工厂
 tests/
   test_verification.py   # 规则级单测
   test_api.py            # 核验端到端集成测试（每测独立临时库）
   test_shuttle.py        # 接驳调度端到端测试（每测独立临时库）
+  test_supply.py         # 补给调拨端到端测试（每测独立临时库）
 ```

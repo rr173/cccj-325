@@ -167,3 +167,57 @@ class ShuttleTripTruncateIn(BaseModel):
 class ShuttleRearrangeIn(BaseModel):
     op_id: str = Field(min_length=1)
     now: int
+
+
+# ---------- 补给调拨 ----------
+
+class _SupplyCommand(BaseModel):
+    op_id: str = Field(min_length=1, description="操作编号；同号同参重送取回原结果，同号异参拒绝")
+    now: int = Field(description="当前赛事时间，本地整数秒；不得早于上一次成功操作")
+
+
+class SupplyStationIn(_SupplyCommand):
+    station: str = Field(min_length=1, description="补给站编号")
+
+
+class SupplyInboundIn(_SupplyCommand):
+    station: str = Field(min_length=1)
+    variety: str = Field(min_length=1, description="品种")
+    lot_no: str = Field(min_length=1, description="批号；同品种同批号跨站共用到期时刻与召回状态")
+    expiry_at: int = Field(description="到期时刻，本地整数秒")
+    quantity: int = Field(gt=0, description="入库数量，正整数")
+
+
+class SupplyTransferIn(_SupplyCommand):
+    source: str = Field(min_length=1, description="来源站")
+    destination: str = Field(min_length=1, description="目的站")
+    variety: str = Field(min_length=1)
+    quantity: int = Field(gt=0, description="所需数量，正整数；不够也能受理")
+    min_expiry: int = Field(description="目的站要求的保质下限（整数秒）")
+
+
+class SupplyShipIn(_SupplyCommand):
+    quantity: int = Field(gt=0, description="本次发运数量，不得超过该单当前预留")
+
+
+class SupplyReceiveIn(_SupplyCommand):
+    shipment_id: int = Field(gt=0, description="发运批次（在途批）编号")
+    quantity: int = Field(gt=0, description="本次点收数量，不得超过该在途批余量")
+    lot_no: Optional[str] = Field(
+        default=None, description="可选：核对实际批号，与发运批批号不一致则拒绝"
+    )
+
+
+class SupplySettleIn(_SupplyCommand):
+    pass
+
+
+class SupplyIssueIn(_SupplyCommand):
+    station: str = Field(min_length=1)
+    variety: str = Field(min_length=1)
+    quantity: int = Field(gt=0, description="直接发放数量；合格库存不足则整单拒绝")
+
+
+class SupplyRecallIn(_SupplyCommand):
+    variety: str = Field(min_length=1)
+    lot_no: str = Field(min_length=1)
