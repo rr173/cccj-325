@@ -120,3 +120,50 @@ class DepartureOut(BaseModel):
 
 
 RunnerStatus.model_rebuild()
+
+
+# ---------- 接驳调度 ----------
+
+class ShuttleStopIn(BaseModel):
+    position: int = Field(gt=0, description="班次内停靠序号，从 1 开始；同名站由位置区分")
+    station: str = Field(min_length=1, description="停靠站编号")
+    planned_ts: int = Field(description="该站计划时间，本地整数秒；各站须严格递增")
+
+
+class ShuttleTripCreate(BaseModel):
+    op_id: str = Field(min_length=1, description="操作编号；同编号同内容重送取回原结果")
+    now: int = Field(description="当前赛事时间，本地整数秒；按非递减顺序办理")
+    capacity: int = Field(gt=0, description="载客量，按相邻停靠点区间分别计算")
+    stops: list[ShuttleStopIn] = Field(min_length=2)
+
+
+class ShuttleRequestCreate(BaseModel):
+    op_id: str = Field(min_length=1)
+    now: int
+    bib: int = Field(gt=0, description="已登记号码牌")
+    origin: str = Field(min_length=1, description="候车站")
+    destination: str = Field(min_length=1, description="目的站")
+    earliest_ts: int = Field(description="最早可上车时间，本地整数秒")
+
+
+class ShuttleStopCompleteIn(BaseModel):
+    op_id: str = Field(min_length=1)
+    now: int = Field(description="办结时间，不得早于该站计划时间")
+    alighting: list[int] = Field(default_factory=list, description="实际下车号码牌列表")
+    boarding: list[int] = Field(default_factory=list, description="实际上车号码牌列表")
+
+
+class ShuttleTripCancelIn(BaseModel):
+    op_id: str = Field(min_length=1)
+    now: int
+
+
+class ShuttleTripTruncateIn(BaseModel):
+    op_id: str = Field(min_length=1)
+    now: int
+    new_terminal_position: int = Field(gt=0, description="仍未办结的停靠位置，作为新终点")
+
+
+class ShuttleRearrangeIn(BaseModel):
+    op_id: str = Field(min_length=1)
+    now: int

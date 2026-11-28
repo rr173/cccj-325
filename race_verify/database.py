@@ -72,6 +72,82 @@ CREATE TABLE IF NOT EXISTS departures (
     review_reason           TEXT,
     reviewed_at             INTEGER
 );
+
+-- 接驳班次：active 正常 / truncated 已折返（new_terminal_position 为新终点）/ cancelled 已取消
+CREATE TABLE IF NOT EXISTS shuttle_trips (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    capacity                INTEGER NOT NULL CHECK (capacity > 0),
+    status                  TEXT NOT NULL DEFAULT 'active',
+    new_terminal_position   INTEGER,
+    created_at              INTEGER NOT NULL
+);
+
+-- 班次的有序停靠点：position 从 1 连续编号，同名站由 position 区分；
+-- status: pending 未办结 / completed 已办结 / skipped 折返或取消后不再停靠
+CREATE TABLE IF NOT EXISTS shuttle_stops (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    trip_id         INTEGER NOT NULL REFERENCES shuttle_trips(id),
+    position        INTEGER NOT NULL,
+    station         TEXT NOT NULL,
+    planned_ts      INTEGER NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    completed_at    INTEGER,
+    UNIQUE(trip_id, position)
+);
+
+-- 接驳请求：同一号码牌至多一单未完成（pending/booked），到达目的站实际下车后结单
+CREATE TABLE IF NOT EXISTS shuttle_requests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    bib         INTEGER NOT NULL REFERENCES runners(bib),
+    origin      TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    earliest_ts INTEGER NOT NULL,
+    status      TEXT NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_shuttle_requests_bib ON shuttle_requests(bib, status);
+
+-- 一次安排（直达或换乘一次）订妥的整段行程
+CREATE TABLE IF NOT EXISTS shuttle_bookings (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    request_id  INTEGER NOT NULL REFERENCES shuttle_requests(id),
+    kind        TEXT NOT NULL,  -- initial 受理时订妥 / rebook 失效后重排
+    status      TEXT NOT NULL DEFAULT 'active',  -- active / released / fulfilled
+    created_at  INTEGER NOT NULL
+);
+
+-- 行程车段：booked 已预约 → boarded 已上车 → completed 已下车；released 失效释放
+CREATE TABLE IF NOT EXISTS shuttle_legs (
+    id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+    booking_id              INTEGER NOT NULL REFERENCES shuttle_bookings(id),
+    request_id              INTEGER NOT NULL REFERENCES shuttle_requests(id),
+    leg_index               INTEGER NOT NULL,
+    trip_id                 INTEGER NOT NULL REFERENCES shuttle_trips(id),
+    board_position          INTEGER NOT NULL,
+    alight_position         INTEGER NOT NULL,
+    status                  TEXT NOT NULL DEFAULT 'booked',
+    boarded_at              INTEGER,
+    alighted_at             INTEGER,
+    actual_alight_position  INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_shuttle_legs_request ON shuttle_legs(request_id, status);
+CREATE INDEX IF NOT EXISTS idx_shuttle_legs_trip ON shuttle_legs(trip_id, status);
+
+-- 调度命令幂等：操作编号 → 原处理结果（仅记录处理成功的命令）
+CREATE TABLE IF NOT EXISTS shuttle_operations (
+    op_id       TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    content     TEXT NOT NULL,
+    response    TEXT NOT NULL,
+    status_code INTEGER NOT NULL,
+    created_at  INTEGER NOT NULL
+);
+
+-- 调度命令流元数据（last_now = 上一命令的赛事时间，保证非递减办理）
+CREATE TABLE IF NOT EXISTS shuttle_meta (
+    key     TEXT PRIMARY KEY,
+    value   INTEGER NOT NULL
+);
 """
 
 

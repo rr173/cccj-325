@@ -13,7 +13,7 @@ from typing import Optional
 from fastapi import APIRouter, Depends, FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
-from . import services
+from . import services, shuttle
 from .database import DEFAULT_DB_PATH, connect, init_db
 from .models import (
     CourseCreate,
@@ -26,6 +26,12 @@ from .models import (
     ScanAck,
     ScanBatchIn,
     ScanIn,
+    ShuttleRearrangeIn,
+    ShuttleRequestCreate,
+    ShuttleStopCompleteIn,
+    ShuttleTripCancelIn,
+    ShuttleTripCreate,
+    ShuttleTripTruncateIn,
     SwitchActivate,
     SwitchConfigIn,
     SwitchConfigOut,
@@ -154,6 +160,95 @@ def get_departure(bib: int, db: sqlite3.Connection = Depends(get_db)):
     if row is None:
         raise services.ServiceError(404, f"选手 {bib} 没有离场记录")
     return services._departure_dict(row)
+
+
+# ---------- 接驳调度 ----------
+
+@router.post("/shuttles/trips")
+def create_shuttle_trip(
+    payload: ShuttleTripCreate, db: sqlite3.Connection = Depends(get_db)
+):
+    """调度员录入班次：有序停靠点、各站计划时间（递增整数秒）、载客量。"""
+    status, body = shuttle.create_trip(db, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.get("/shuttles/trips")
+def list_shuttle_trips(db: sqlite3.Connection = Depends(get_db)):
+    return shuttle.list_trips(db)
+
+
+@router.get("/shuttles/trips/{trip_id}")
+def get_shuttle_trip(trip_id: int, db: sqlite3.Connection = Depends(get_db)):
+    """查班次：尚未走过的各段占座与各停靠点实际办结情况。"""
+    return shuttle.trip_view(db, trip_id)
+
+
+@router.post("/shuttles/trips/{trip_id}/cancel")
+def cancel_shuttle_trip(
+    trip_id: int,
+    payload: ShuttleTripCancelIn,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """首站办结前取消班次，受影响预约自动释放并重排。"""
+    status, body = shuttle.cancel_trip(db, trip_id, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.post("/shuttles/trips/{trip_id}/truncate")
+def truncate_shuttle_trip(
+    trip_id: int,
+    payload: ShuttleTripTruncateIn,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """指定一个仍未办结的停靠位置作为新终点，后续各站不再停靠。"""
+    status, body = shuttle.truncate_trip(db, trip_id, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.post("/shuttles/trips/{trip_id}/stops/{position}/complete")
+def complete_shuttle_stop(
+    trip_id: int,
+    position: int,
+    payload: ShuttleStopCompleteIn,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """按停靠顺序办结一站：提交实际下车与上车名单（同一站先下后上）。"""
+    status, body = shuttle.complete_stop(db, trip_id, position, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.post("/shuttles/requests")
+def create_shuttle_request(
+    payload: ShuttleRequestCreate, db: sqlite3.Connection = Depends(get_db)
+):
+    """受理接驳请求并尝试一次订妥整段行程；无可订行程则登记待安排。"""
+    status, body = shuttle.create_request(db, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
+
+
+@router.get("/shuttles/requests")
+def list_shuttle_requests(
+    bib: Optional[int] = None, db: sqlite3.Connection = Depends(get_db)
+):
+    return shuttle.list_requests(db, bib)
+
+
+@router.get("/shuttles/requests/{request_id}")
+def get_shuttle_request(request_id: int, db: sqlite3.Connection = Depends(get_db)):
+    """查一单：当前预约、已发生的上下车、是否还需安排。"""
+    return shuttle.request_view(db, request_id)
+
+
+@router.post("/shuttles/requests/{request_id}/rearrange")
+def rearrange_shuttle_request(
+    request_id: int,
+    payload: ShuttleRearrangeIn,
+    db: sqlite3.Connection = Depends(get_db),
+):
+    """调度员为待安排的单重新安排。"""
+    status, body = shuttle.rearrange_request(db, request_id, payload.model_dump())
+    return JSONResponse(status_code=status, content=body)
 
 
 @asynccontextmanager
